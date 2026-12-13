@@ -1687,3 +1687,34 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
         .is_some());
     assert_no_foreign_key_violations(&pool).await;
 }
+
+#[tokio::test]
+async fn generation_clock_is_monotonic_and_resumes_above_every_persisted_generation() {
+    let (pool, service) = migrated_service().await;
+    let first = service.begin_media_reconciliation().await.unwrap();
+    let second = service.begin_media_reconciliation().await.unwrap();
+    assert!(second.0 > first.0);
+
+    sqlx::query(
+        "INSERT INTO movie_catalog_scopes (scope_key, committed_generation) VALUES ('s', 41)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Viewer inventories share the clock; the pool enforces foreign keys, so
+    // bypass the server reference to seed a persisted generation.
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO library_viewer_inventories (user_id, server_id, generation) VALUES ('u', 1, 99)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A fresh service on the same database models a process restart.
+    let restarted = MediaStorageService::new(pool.clone());
+    let resumed = restarted.begin_media_reconciliation().await.unwrap();
+    assert_eq!(resumed.0, 100);
+    assert_eq!(restarted.begin_media_reconciliation().await.unwrap().0, 101);
+}
