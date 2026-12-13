@@ -2,15 +2,43 @@
 use super::*;
 
 impl MediaStorageService {
+    /// Hands out a new generation fence without touching the database.
+    ///
+    /// SQLite has a single writer, so a database-backed counter made every
+    /// playback, lookup and refresh request queue behind long catalog syncs.
+    /// Only committed generations are persisted (on the catalog tables), so
+    /// the counter is seeded from their maximum and stays monotonic across
+    /// restarts. Generations that were handed out but never committed have no
+    /// stored effects and may safely be reissued after a restart.
     pub(crate) async fn begin_media_reconciliation(
         &self,
     ) -> Result<ReconciliationGeneration, sqlx::Error> {
-        let (generation,): (i64,) = sqlx::query_as(
-            "UPDATE movie_version_clock SET generation = generation + 1 WHERE singleton = 1 RETURNING generation",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(ReconciliationGeneration(generation))
+        let clock = self
+            .generation_clock
+            .get_or_try_init(|| async {
+                let (seed,): (i64,) = sqlx::query_as(
+                    r#"
+                    SELECT MAX(
+                        COALESCE((SELECT MAX(generation) FROM movie_version_clock), 0),
+                        COALESCE((SELECT MAX(committed_generation) FROM movie_catalog_scopes), 0),
+                        COALESCE((SELECT MAX(sources_generation) FROM movie_catalog_scopes), 0),
+                        COALESCE((SELECT MAX(committed_generation) FROM movie_catalog_sources), 0),
+                        COALESCE((SELECT MAX(committed_generation) FROM movie_catalog_type_generations), 0),
+                        COALESCE((SELECT MAX(generation) FROM movie_catalog_sightings), 0),
+                        COALESCE((SELECT MAX(aliases_generation) FROM movie_version_members), 0),
+                        COALESCE((SELECT MAX(sources_generation) FROM movie_version_members), 0),
+                        COALESCE((SELECT MAX(generation) FROM library_viewer_inventories), 0)
+                    )
+                    "#,
+                )
+                .fetch_one(&self.pool)
+                .await?;
+                Ok::<_, sqlx::Error>(AtomicI64::new(seed))
+            })
+            .await?;
+        Ok(ReconciliationGeneration(
+            clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+        ))
     }
 
     #[cfg(test)]
@@ -89,6 +117,31 @@ impl MediaStorageService {
     ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
         let generation = generation.0;
         let _guard = self.media_version_reconciliation.lock().await;
+        // Resolve virtual ids to mapping rows before taking the write lock.
+        // These are read-only lookups; doing them inside the transaction held
+        // SQLite's single writer for one query per catalog item.
+        let mut mapping_ids = HashMap::<(i64, String), i64>::new();
+        for snapshot in snapshots {
+            for observation in &snapshot.observations {
+                let key = (
+                    snapshot.server_id.as_i64(),
+                    observation.virtual_media_id.normalized().into_string(),
+                );
+                if mapping_ids.contains_key(&key) {
+                    continue;
+                }
+                let mapping: Option<(i64,)> = sqlx::query_as(
+                    "SELECT id FROM media_mappings WHERE virtual_media_id = ? AND server_id = ?",
+                )
+                .bind(&key.1)
+                .bind(key.0)
+                .fetch_optional(&self.pool)
+                .await?;
+                if let Some((id,)) = mapping {
+                    mapping_ids.insert(key, id);
+                }
+            }
+        }
         let mut transaction = self.pool.begin().await?;
         let scope_id = Self::media_scope_id(&mut transaction, scope_key).await?;
         let (scope_sources_generation,): (i64,) =
@@ -137,14 +190,10 @@ impl MediaStorageService {
                 {
                     continue;
                 }
-                let mapping: Option<(i64,)> = sqlx::query_as(
-                    "SELECT id FROM media_mappings WHERE virtual_media_id = ? AND server_id = ?",
-                )
-                .bind(observation.virtual_media_id.normalized())
-                .bind(snapshot.server_id.as_i64())
-                .fetch_optional(&mut *transaction)
-                .await?;
-                let Some((mapping_id,)) = mapping else {
+                let Some(&mapping_id) = mapping_ids.get(&(
+                    snapshot.server_id.as_i64(),
+                    observation.virtual_media_id.normalized().into_string(),
+                )) else {
                     continue;
                 };
                 observed_mapping_ids.insert(mapping_id);

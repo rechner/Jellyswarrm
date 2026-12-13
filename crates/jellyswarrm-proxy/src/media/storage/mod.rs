@@ -1,7 +1,7 @@
 //! Own persisted media storage, its caches, and narrow mapping/version/inventory exports.
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{atomic::AtomicI64, Arc},
     time::Duration,
 };
 
@@ -38,6 +38,9 @@ pub(crate) struct MediaStorageService {
     pool: SqlitePool,
     original_mapping_cache: Cache<String, MediaMapping>,
     media_version_reconciliation: Arc<tokio::sync::Mutex<()>>,
+    /// Last handed-out reconciliation generation, seeded lazily from the
+    /// highest generation persisted by any committed reconciliation.
+    generation_clock: Arc<tokio::sync::OnceCell<AtomicI64>>,
 }
 
 mod inventory;
@@ -53,6 +56,7 @@ impl MediaStorageService {
                 .max_capacity(100_000)
                 .build(),
             media_version_reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            generation_clock: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 }
