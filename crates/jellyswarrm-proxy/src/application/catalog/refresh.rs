@@ -6,6 +6,7 @@ use crate::{
     libraries::service::{VirtualLibraryAccessScope, VirtualLibraryResolution},
     media::storage::ReconciliationMode,
 };
+use tracing::Instrument;
 
 use super::{
     fetch::fetch_refresh_catalog,
@@ -131,6 +132,7 @@ pub(crate) async fn refresh(
         &policy,
         fetched,
     )
+    .instrument(tracing::info_span!("inventory_sync", trigger = "refresh"))
     .await?;
     let response = serde_json::to_value(items.into_response_with_policy(&policy, shape))
         .map_err(ApplicationError::Serialization)?;

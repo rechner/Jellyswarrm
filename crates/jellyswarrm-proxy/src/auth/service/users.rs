@@ -172,7 +172,12 @@ impl UserAuthorizationService {
             if !row.try_get::<bool, _>("api_key")?
                 && row.try_get::<i64, _>("last_used_at")? <= chrono::Utc::now().timestamp() - 600
             {
-                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(row.try_get::<i64,_>("login_id")?).execute(&self.pool).await?;
+                // Best-effort bookkeeping: a busy database must not fail an
+                // otherwise valid authenticated request.
+                let login_id = row.try_get::<i64, _>("login_id")?;
+                if let Err(error) = sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(login_id).execute(&self.pool).await {
+                    tracing::warn!(login_id, %error, "Failed to refresh client login last_used_at");
+                }
             }
         }
         row.map(|row| {
