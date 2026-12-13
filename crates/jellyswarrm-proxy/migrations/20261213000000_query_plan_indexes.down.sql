@@ -1,0 +1,2 @@
+DROP INDEX idx_movie_version_group_ids_group;
+DROP INDEX idx_movie_version_aliases_provider;
