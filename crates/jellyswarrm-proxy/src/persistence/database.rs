@@ -2,6 +2,7 @@
 use super::legacy_server_identity::canonicalize_legacy_server_identity;
 use crate::{config::Paths, persistence::MIGRATOR};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::ConnectOptions;
 use std::time::Duration;
 use tracing::error;
 pub(crate) async fn connect(paths: &Paths) -> Result<sqlx::SqlitePool, Box<dyn std::error::Error>> {
@@ -11,7 +12,8 @@ pub(crate) async fn connect(paths: &Paths) -> Result<sqlx::SqlitePool, Box<dyn s
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(30));
+        .busy_timeout(Duration::from_secs(30))
+        .log_slow_statements(tracing::log::LevelFilter::Warn, Duration::from_millis(250));
 
     let pool = SqlitePoolOptions::new()
         .after_connect(|connection, _| {

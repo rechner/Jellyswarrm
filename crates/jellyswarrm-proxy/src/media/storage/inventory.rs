@@ -1,6 +1,30 @@
 //! Reconcile complete or partial catalog evidence and rebuild stable media groups atomically.
 use super::*;
 
+use std::time::{Duration, Instant};
+
+/// Row counts observed while rebuilding media groups, for diagnostics only.
+#[derive(Default)]
+pub(super) struct RebuildStats {
+    member_count: usize,
+    alias_count: usize,
+    group_alias_count: usize,
+}
+
+/// Per-phase durations of one `reconcile_inventory` call, for diagnostics only.
+#[derive(Default)]
+struct ReconcileTimings {
+    mutex_wait: Duration,
+    lookup_phase: Duration,
+    begin_wait: Duration,
+    write_phase: Duration,
+    rebuild_phase: Duration,
+    commit: Duration,
+    member_count: usize,
+    alias_count: usize,
+    group_alias_count: usize,
+}
+
 impl MediaStorageService {
     /// Hands out a new generation fence without touching the database.
     ///
@@ -107,6 +131,9 @@ impl MediaStorageService {
         }
     }
 
+    /// Wraps the reconciliation with per-phase timing and emits one summary
+    /// line per call. The triggering workflow is carried by the enclosing
+    /// `inventory_sync` span (field `trigger`) set by the callers.
     pub(super) async fn reconcile_inventory(
         &self,
         scope_key: &str,
@@ -115,8 +142,65 @@ impl MediaStorageService {
         prune_missing_sources: bool,
         complete_types: &BTreeSet<MediaKind>,
     ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
+        let started = Instant::now();
+        let mut timings = ReconcileTimings::default();
+        let result = self
+            .reconcile_inventory_timed(
+                scope_key,
+                generation,
+                snapshots,
+                prune_missing_sources,
+                complete_types,
+                &mut timings,
+            )
+            .await;
+        let total = started.elapsed();
+        let snapshot_count = snapshots.len();
+        let observation_count: usize = snapshots.iter().map(|s| s.observations.len()).sum();
+        let ok = result.is_ok();
+        macro_rules! emit {
+            ($level:ident) => {
+                tracing::$level!(
+                    scope_key,
+                    ok,
+                    snapshot_count,
+                    observation_count,
+                    member_count = timings.member_count,
+                    alias_count = timings.alias_count,
+                    group_alias_count = timings.group_alias_count,
+                    mutex_wait_ms = timings.mutex_wait.as_millis() as u64,
+                    lookup_phase_ms = timings.lookup_phase.as_millis() as u64,
+                    begin_wait_ms = timings.begin_wait.as_millis() as u64,
+                    write_phase_ms = timings.write_phase.as_millis() as u64,
+                    rebuild_phase_ms = timings.rebuild_phase.as_millis() as u64,
+                    commit_ms = timings.commit.as_millis() as u64,
+                    total_ms = total.as_millis() as u64,
+                    "inventory reconcile timings"
+                )
+            };
+        }
+        if total >= Duration::from_millis(250) {
+            emit!(info);
+        } else {
+            emit!(debug);
+        }
+        result
+    }
+
+    async fn reconcile_inventory_timed(
+        &self,
+        scope_key: &str,
+        generation: ReconciliationGeneration,
+        snapshots: &[MediaCatalogSnapshot],
+        prune_missing_sources: bool,
+        complete_types: &BTreeSet<MediaKind>,
+        timings: &mut ReconcileTimings,
+    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
         let generation = generation.0;
+        let mut lap = Instant::now();
         let _guard = self.media_version_reconciliation.lock().await;
+        timings.mutex_wait = lap.elapsed();
+        lap = Instant::now();
         // Resolve virtual ids to mapping rows before taking the write lock.
         // These are read-only lookups; doing them inside the transaction held
         // SQLite's single writer for one query per catalog item.
@@ -147,8 +231,12 @@ impl MediaStorageService {
             }
         }
         drop(lookup);
+        timings.lookup_phase = lap.elapsed();
+        lap = Instant::now();
         let mut transaction = self.pool.begin().await?;
         let scope_id = Self::media_scope_id(&mut transaction, scope_key).await?;
+        timings.begin_wait = lap.elapsed();
+        lap = Instant::now();
         let (scope_sources_generation,): (i64,) =
             sqlx::query_as("SELECT sources_generation FROM movie_catalog_scopes WHERE id = ?")
                 .bind(scope_id)
@@ -367,8 +455,16 @@ impl MediaStorageService {
                 .await?;
         }
 
-        let stable_groups = Self::rebuild_media_groups(&mut transaction, scope_id).await?;
+        timings.write_phase = lap.elapsed();
+        lap = Instant::now();
+        let (stable_groups, stats) = Self::rebuild_media_groups(&mut transaction, scope_id).await?;
+        timings.member_count = stats.member_count;
+        timings.alias_count = stats.alias_count;
+        timings.group_alias_count = stats.group_alias_count;
+        timings.rebuild_phase = lap.elapsed();
+        lap = Instant::now();
         transaction.commit().await?;
+        timings.commit = lap.elapsed();
         Ok(stable_groups)
     }
 
@@ -417,7 +513,7 @@ impl MediaStorageService {
     pub(super) async fn rebuild_media_groups(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
+    ) -> Result<(HashMap<VirtualItemId, StableMediaGroup>, RebuildStats), sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT DISTINCT
@@ -443,6 +539,10 @@ impl MediaStorageService {
         .bind(scope_id)
         .fetch_all(&mut **transaction)
         .await?;
+        let mut stats = RebuildStats {
+            member_count: rows.len(),
+            ..RebuildStats::default()
+        };
         let mut members = rows
             .into_iter()
             .map(|row| ActiveMediaMember {
@@ -468,6 +568,7 @@ impl MediaStorageService {
         .bind(scope_id)
         .fetch_all(&mut **transaction)
         .await?;
+        stats.alias_count = alias_rows.len();
         for row in alias_rows {
             let mapping_id: i64 = row.get("media_mapping_id");
             let Some(&position) = member_positions.get(&mapping_id) else {
@@ -552,6 +653,7 @@ impl MediaStorageService {
         .bind(scope_id)
         .fetch_all(&mut **transaction)
         .await?;
+        stats.group_alias_count = group_alias_rows.len();
         let mut historical_groups = HashMap::new();
         for row in group_alias_rows {
             let provider: String = row.get("provider");
@@ -760,7 +862,7 @@ impl MediaStorageService {
                 );
             }
         }
-        Ok(assignments)
+        Ok((assignments, stats))
     }
 
     pub(super) async fn create_media_group(

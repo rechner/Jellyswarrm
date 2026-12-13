@@ -3,6 +3,7 @@ use crate::application::error::ApplicationError;
 use crate::media::presentation::CatalogItem;
 use crate::protocol::models::enums::BaseItemKind;
 use std::collections::{BTreeSet, HashMap};
+use tracing::Instrument;
 
 use crate::application::media_services::MediaServices;
 use crate::{
@@ -198,6 +199,10 @@ async fn get_reconciled_catalog_uncached(
         &policy,
         fetched,
     )
+    .instrument(tracing::info_span!(
+        "inventory_sync",
+        trigger = "interactive_fetch"
+    ))
     .await?;
     if let Some(start_id) = policy.episode_start_id.as_deref() {
         // Alternate/member episode IDs collapse to a different public ID. Use
