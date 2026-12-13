@@ -121,6 +121,10 @@ impl MediaStorageService {
         // These are read-only lookups; doing them inside the transaction held
         // SQLite's single writer for one query per catalog item.
         let mut mapping_ids = HashMap::<(i64, String), i64>::new();
+        // One connection for every lookup: acquiring per query costs a pool
+        // round trip each. It is released before the transaction begins so
+        // single-connection pools cannot deadlock.
+        let mut lookup = self.pool.acquire().await?;
         for snapshot in snapshots {
             for observation in &snapshot.observations {
                 let key = (
@@ -135,13 +139,14 @@ impl MediaStorageService {
                 )
                 .bind(&key.1)
                 .bind(key.0)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *lookup)
                 .await?;
                 if let Some((id,)) = mapping {
                     mapping_ids.insert(key, id);
                 }
             }
         }
+        drop(lookup);
         let mut transaction = self.pool.begin().await?;
         let scope_id = Self::media_scope_id(&mut transaction, scope_key).await?;
         let (scope_sources_generation,): (i64,) =
